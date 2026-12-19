@@ -120,6 +120,49 @@ enum HengeLog {
         if logFD >= 0 { fsync(logFD) }
     }
 
+    /// Flushes `idream.log` and copies it to a fresh temporary snapshot so the
+    /// share sheet reads a stable file while logging continues.
+    static func prepareShareSnapshot() throws -> URL {
+        let fm = FileManager.default
+        let source = logFileURL
+        guard fm.fileExists(atPath: source.path) else {
+            throw NSError(
+                domain: "HengeLog",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "idream.log has not been created yet."]
+            )
+        }
+        writeLock.lock()
+        flushNow()
+        writeLock.unlock()
+
+        let shareRoot = fm.temporaryDirectory.appendingPathComponent("idream-log-share", isDirectory: true)
+        let now = Date()
+        if let existing = try? fm.contentsOfDirectory(
+            at: shareRoot,
+            includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey]
+        ) {
+            for item in existing {
+                let values = try? item.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+                let stamp = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+                if now.timeIntervalSince(stamp) > 300 {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
+
+        let attemptDir = shareRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: attemptDir, withIntermediateDirectories: true)
+        let snapshot = attemptDir.appendingPathComponent(source.lastPathComponent)
+        do {
+            try fm.copyItem(at: source, to: snapshot)
+            return snapshot
+        } catch {
+            try? fm.removeItem(at: attemptDir)
+            throw error
+        }
+    }
+
     /// Point stdout and stderr at a pipe we drain ourselves.
     ///
     /// Uses raw pipe(2) descriptors held in statics rather than Foundation's Pipe.

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
@@ -33,6 +34,9 @@ struct SettingsView: View {
     @AppStorage(MacAppsFeature.key) private var macApps = false
     @State private var pickingExternalFolder = false
     @State private var ssdDialog: SSDDialog?
+    @State private var shareAnchor = ShareAnchorBox()
+    @State private var preparingLogShare = false
+    @State private var logShareError: String?
 
     private var inputDescription: String {
         if inputMode == .touchscreen {
@@ -260,7 +264,21 @@ struct SettingsView: View {
                 }
                 .listRowBackground(Desk.card)
                 Section(L10n.text("Diagnostic Logs")) {
-                    ShareLink(item: HengeLog.logFileURL) { Label(L10n.text("Share idream.log"), systemImage: "square.and.arrow.up") }
+                    Button {
+                        shareLog()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Label(L10n.text("Share idream.log"), systemImage: "square.and.arrow.up")
+                            Spacer()
+                            if preparingLogShare {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(preparingLogShare)
+                    .background(ShareAnchorView(box: shareAnchor))
                 }
                 .listRowBackground(Desk.card)
                 Section(L10n.text("About iDream")) {
@@ -282,6 +300,14 @@ struct SettingsView: View {
                 if case let .success(url) = result {
                     _ = extStorage.selectFolder(url)
                 }
+            }
+            .alert(
+                L10n.text("Unable to Share Log"),
+                isPresented: Binding(get: { logShareError != nil }, set: { if !$0 { logShareError = nil } })
+            ) {
+                Button(L10n.text("OK"), role: .cancel) {}
+            } message: {
+                Text(logShareError ?? "")
             }
             .confirmationDialog(
                 ssdDialogTitle,
@@ -317,5 +343,110 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private func shareLog() {
+        guard !preparingLogShare else { return }
+        preparingLogShare = true
+        Task { @MainActor in
+            do {
+                let snapshotURL = try await Task.detached(priority: .userInitiated) {
+                    try HengeLog.prepareShareSnapshot()
+                }.value
+                preparingLogShare = false
+                if !LogSharePresenter.present(fileURL: snapshotURL, from: shareAnchor.view) {
+                    logShareError = L10n.text("Could not open the share sheet right now. Please try again.")
+                }
+            } catch {
+                preparingLogShare = false
+                logShareError = error.localizedDescription
+            }
+        }
+    }
+}
+
+private final class ShareAnchorBox {
+    weak var view: UIView?
+}
+
+private struct ShareAnchorView: UIViewRepresentable {
+    let box: ShareAnchorBox
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        box.view = view
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        box.view = uiView
+    }
+}
+
+@MainActor
+private enum LogSharePresenter {
+    private static func activeKeyWindow() -> UIWindow? {
+        let appScenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
+        let preferred = appScenes.filter { $0.activationState == .foregroundActive }
+            + appScenes.filter { $0.activationState == .foregroundInactive }
+        for scene in preferred {
+            if let key = scene.windows.first(where: \.isKeyWindow) {
+                return key
+            }
+            if let visible = scene.windows.first(where: { !$0.isHidden }) {
+                return visible
+            }
+        }
+        return nil
+    }
+
+    private static func topViewController(from window: UIWindow) -> UIViewController? {
+        guard var presenter = window.rootViewController else { return nil }
+        while let presented = presenter.presentedViewController {
+            if presented.isBeingDismissed { return nil }
+            presenter = presented
+        }
+        guard !(presenter is UIActivityViewController),
+              !presenter.isBeingPresented,
+              !presenter.isBeingDismissed else {
+            return nil
+        }
+        return presenter
+    }
+
+    @discardableResult
+    static func present(fileURL: URL, from anchorView: UIView?) -> Bool {
+        guard let window = anchorView?.window ?? activeKeyWindow(),
+              let presenter = topViewController(from: window),
+              let presenterView = presenter.view else {
+            return false
+        }
+        let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        if let popover = activity.popoverPresentationController {
+            popover.sourceView = presenterView
+            popover.passthroughViews = nil
+            if let anchorView,
+               anchorView.window === window,
+               !anchorView.bounds.isEmpty {
+                let rect = anchorView.convert(anchorView.bounds, to: presenterView)
+                let clipped = rect.intersection(presenterView.bounds)
+                if !clipped.isNull && !clipped.isEmpty {
+                    popover.sourceRect = clipped
+                    popover.permittedArrowDirections = [.up, .down]
+                } else {
+                    popover.sourceRect = CGRect(x: presenterView.bounds.midX, y: presenterView.bounds.midY, width: 1, height: 1)
+                    popover.permittedArrowDirections = []
+                }
+            } else {
+                popover.sourceRect = CGRect(x: presenterView.bounds.midX, y: presenterView.bounds.midY, width: 1, height: 1)
+                popover.permittedArrowDirections = []
+            }
+        }
+        presenter.present(activity, animated: true)
+        return true
     }
 }
