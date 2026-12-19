@@ -1749,6 +1749,57 @@ static NSInteger g_spell_tag;
 }
 @end
 
+#if !TARGET_OS_OSX
+@interface HKPanelPickerDelegate : NSObject
+@property(nonatomic, copy) void (^completion)(NSArray<NSURL *> *urls);
+@end
+
+@implementation HKPanelPickerDelegate
+- (void)documentPicker:(id)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    void (^cb)(NSArray<NSURL *> *) = self.completion;
+    self.completion = nil;
+    if (cb) cb(urls ?: @[]);
+}
+- (void)documentPickerWasCancelled:(id)controller {
+    (void)controller;
+    void (^cb)(NSArray<NSURL *> *) = self.completion;
+    self.completion = nil;
+    if (cb) cb(nil);
+}
+@end
+
+static id hk_panel_top_view_controller(void) {
+    Class appCls = objc_getClass("UIApplication");
+    if (!appCls) return nil;
+    id app = ((id (*)(id, SEL))objc_msgSend)(appCls, sel_registerName("sharedApplication"));
+    NSSet *scenes = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("connectedScenes"));
+    Class wsCls = objc_getClass("UIWindowScene");
+    id keyWin = nil;
+    for (id sc in scenes) {
+        if (wsCls && ![sc isKindOfClass:wsCls]) continue;
+        NSInteger state = ((NSInteger (*)(id, SEL))objc_msgSend)(sc, sel_registerName("activationState"));
+        if (state != 0 && state != 1) continue; /* foregroundActive / foregroundInactive */
+        NSArray *wins = ((id (*)(id, SEL))objc_msgSend)(sc, sel_registerName("windows"));
+        for (id w in wins) {
+            BOOL isKey = ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isKeyWindow"));
+            if (isKey) { keyWin = w; break; }
+            BOOL hidden = ((BOOL (*)(id, SEL))objc_msgSend)(w, sel_registerName("isHidden"));
+            if (!hidden && !keyWin) keyWin = w;
+        }
+        if (keyWin) break;
+    }
+    if (!keyWin) return nil;
+    id vc = ((id (*)(id, SEL))objc_msgSend)(keyWin, sel_registerName("rootViewController"));
+    while (vc) {
+        id presented = ((id (*)(id, SEL))objc_msgSend)(vc, sel_registerName("presentedViewController"));
+        if (!presented) break;
+        vc = presented;
+    }
+    return vc;
+}
+#endif
+
 @interface NSSavePanel : HKShimObject
 @property(nonatomic, copy) NSURL *directoryURL;
 @property(nonatomic, copy) NSString *nameFieldStringValue, *nameFieldLabel, *message, *prompt, *title, *identifier;
@@ -1759,16 +1810,102 @@ static NSInteger g_spell_tag;
 @property(nonatomic, strong) NSView *accessoryView;
 @property(nonatomic, readonly) NSURL *URL;
 @end
-@implementation NSSavePanel
+@implementation NSSavePanel {
+@protected
+    NSURL *_pickedURL;
+    NSArray<NSURL *> *_pickedURLs;
+}
 + (instancetype)savePanel { return [[self alloc] init]; }
+- (NSURL *)URL { return _pickedURL; }
+
+- (void)hk_presentPickerWithTypes:(NSArray<UTType *> *)types
+                  allowMultiple:(BOOL)allowMultiple
+                      savePanel:(BOOL)isSave
+                     completion:(void (^)(NSModalResponse))handler {
+#if !TARGET_OS_OSX
+    Class pickerCls = objc_getClass("UIDocumentPickerViewController");
+    id presenter = hk_panel_top_view_controller();
+    if (!pickerCls || !presenter) {
+        hk_log("%s: no iOS presenter available, answered as cancelled", object_getClassName(self));
+        if (handler) on_main(^{ handler(0); });
+        return;
+    }
+    id picker = ((id (*)(id, SEL))objc_msgSend)(pickerCls, sel_registerName("alloc"));
+    picker = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(picker, sel_registerName("initForOpeningContentTypes:asCopy:"), types, NO);
+    if (!picker) {
+        if (handler) on_main(^{ handler(0); });
+        return;
+    }
+    if (!isSave) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(picker, sel_registerName("setAllowsMultipleSelection:"), allowMultiple);
+    }
+    if (self.directoryURL) {
+        ((void (*)(id, SEL, id))objc_msgSend)(picker, sel_registerName("setDirectoryURL:"), self.directoryURL);
+    }
+    HKPanelPickerDelegate *del = [HKPanelPickerDelegate new];
+    objc_setAssociatedObject(picker, "hk_panel_del", del, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    del.completion = ^(NSArray<NSURL *> *urls) {
+        if (!urls || urls.count == 0) {
+            self->_pickedURL = nil;
+            self->_pickedURLs = @[];
+            if (handler) handler(0);
+            return;
+        }
+        for (NSURL *u in urls) [u startAccessingSecurityScopedResource];
+        if (isSave) {
+            NSString *name = self.nameFieldStringValue.length ? self.nameFieldStringValue : @"Untitled";
+            self->_pickedURL = [urls.firstObject URLByAppendingPathComponent:name];
+            self->_pickedURLs = self->_pickedURL ? @[self->_pickedURL] : @[];
+        } else {
+            self->_pickedURLs = [urls copy];
+            self->_pickedURL = urls.firstObject;
+        }
+        hk_log("%s: picked %s", object_getClassName(self), self->_pickedURL.path.UTF8String ?: "?");
+        if (handler) handler(1); /* NSModalResponseOK */
+    };
+    ((void (*)(id, SEL, id))objc_msgSend)(picker, sel_registerName("setDelegate:"), del);
+    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(presenter, sel_registerName("presentViewController:animated:completion:"), picker, YES, nil);
+#else
+    (void)types; (void)allowMultiple; (void)isSave;
+    hk_log("%s: answered as cancelled", object_getClassName(self));
+    if (handler) on_main(^{ handler(0); });
+#endif
+}
+
+- (void)hk_beginPanelWithCompletion:(void (^)(NSModalResponse))handler {
+    [self hk_presentPickerWithTypes:@[UTTypeFolder] allowMultiple:NO savePanel:YES completion:handler];
+}
+
 - (NSModalResponse)runModal {
+#if !TARGET_OS_OSX
+    if (![NSThread isMainThread]) {
+        __block NSModalResponse result = 0;
+        dispatch_sync(dispatch_get_main_queue(), ^{ result = [self runModal]; });
+        return result;
+    }
+    __block BOOL done = NO;
+    __block NSModalResponse result = 0;
+    [self hk_beginPanelWithCompletion:^(NSModalResponse r) {
+        result = r;
+        done = YES;
+    }];
+    while (!done) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+    }
+    return result;
+#else
     hk_log("%s: answered as cancelled", object_getClassName(self));
     return 0;
+#endif
 }
-- (NSModalResponse)runModalForDirectory:(NSString *)path file:(NSString *)name { return [self runModal]; }
+- (NSModalResponse)runModalForDirectory:(NSString *)path file:(NSString *)name {
+    if (path.length) self.directoryURL = [NSURL fileURLWithPath:path];
+    if (name.length) self.nameFieldStringValue = name;
+    return [self runModal];
+}
 - (void)beginSheetModalForWindow:(NSWindow *)window completionHandler:(void (^)(NSModalResponse))handler {
-    NSModalResponse r = [self runModal];
-    if (handler) on_main(^{ handler(r); });
+    (void)window;
+    on_main(^{ [self hk_beginPanelWithCompletion:handler]; });
 }
 - (void)beginWithCompletionHandler:(void (^)(NSModalResponse))handler { [self beginSheetModalForWindow:nil completionHandler:handler]; }
 - (void)ok:(id)sender {}
@@ -1791,7 +1928,14 @@ static NSInteger g_spell_tag;
     }
     return self;
 }
-- (NSArray<NSURL *> *)URLs { return @[]; }
+- (NSArray<NSURL *> *)URLs { return _pickedURLs ?: @[]; }
+- (void)hk_beginPanelWithCompletion:(void (^)(NSModalResponse))handler {
+    NSArray<UTType *> *types;
+    if (self.canChooseDirectories && !self.canChooseFiles) types = @[UTTypeFolder];
+    else if (self.canChooseDirectories && self.canChooseFiles) types = @[UTTypeItem, UTTypeFolder];
+    else types = @[UTTypeItem];
+    [self hk_presentPickerWithTypes:types allowMultiple:self.allowsMultipleSelection savePanel:NO completion:handler];
+}
 @end
 
 @interface NSPrintInfo : HKShimObject <NSCopying>

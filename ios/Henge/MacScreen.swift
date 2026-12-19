@@ -900,6 +900,8 @@ struct MacAppScreen: View {
     @State private var status = "Loading…"
     @State private var loadFailure: String?
     @State private var started = false
+    @State private var trackpad = UserDefaults.standard.object(forKey: MacScreenUIView.trackpadKey) as? Bool ?? true
+    @State private var hudHidden = false
     @AppStorage("henge.tl.resAuto") private var resAuto = true
     @AppStorage("henge.tl.resW") private var resW = 0
     @AppStorage("henge.tl.resH") private var resH = 0
@@ -932,6 +934,49 @@ struct MacAppScreen: View {
         let _ = interfaceLocale
         ZStack(alignment: .topLeading) {
             MacScreenView(screen: screen).ignoresSafeArea()
+            if loadFailure == nil {
+                Group {
+                    if hudHidden {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) { hudHidden = false }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.65))
+                                .frame(width: 30, height: 30)
+                                .background(.black.opacity(0.28), in: Circle())
+                        }
+                        .accessibilityLabel(L10n.text("Show Controls"))
+                    } else {
+                        HStack(spacing: 10) {
+                            Button {
+                                trackpad.toggle()
+                                MacScreenHub.shared.view?.trackpad = trackpad
+                            } label: {
+                                Image(systemName: trackpad ? "cursorarrow" : "hand.point.up.left")
+                                    .font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+                                    .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+                            }
+                            .accessibilityLabel(trackpad ? L10n.text("Trackpad Mode") : L10n.text("Direct Touch Mode"))
+                            MacMenuButton().frame(width: 38, height: 38)
+                            Button { MacScreenHub.shared.view?.toggleKeyboard() } label: {
+                                Image(systemName: "keyboard").font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+                                    .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+                            }
+                            .accessibilityLabel(L10n.text("Keyboard"))
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) { hudHidden = true }
+                            } label: {
+                                Image(systemName: "eye.slash").font(.system(size: 14, weight: .medium)).foregroundStyle(.white.opacity(0.8))
+                                    .frame(width: 34, height: 34).background(.black.opacity(0.45), in: Circle())
+                            }
+                            .accessibilityLabel(L10n.text("Hide Controls"))
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .padding(14)
+            }
             if let loadFailure {
                 ZStack {
                     Color.black.opacity(0.65).ignoresSafeArea()
