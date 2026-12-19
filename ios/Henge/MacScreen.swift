@@ -903,6 +903,7 @@ struct MacAppScreen: View {
     @AppStorage("henge.tl.resAuto") private var resAuto = true
     @AppStorage("henge.tl.resW") private var resW = 0
     @AppStorage("henge.tl.resH") private var resH = 0
+    @AppStorage("henge.tl.resRetina") private var resRetina = false
 
     private var screen: CGSize {
         if resAuto { return MacAppScreen.screenSize() }
@@ -915,7 +916,7 @@ struct MacAppScreen: View {
     }
 
     private var screenScale: CGFloat {
-        resAuto ? min(UIScreen.main.scale, 2) : 1.0
+        resAuto ? min(UIScreen.main.scale, 2) : (resRetina ? 2.0 : 1.0)
     }
 
     /// The Mac's screen in points: the device's long side by short side, made a little larger than the device so
@@ -931,8 +932,26 @@ struct MacAppScreen: View {
         let _ = interfaceLocale
         ZStack(alignment: .topLeading) {
             MacScreenView(screen: screen).ignoresSafeArea()
-            if !started || !status.isEmpty || loadFailure != nil {
-                Text(loadFailure.map { L10n.format("Unable to open: %@", $0) } ?? L10n.text(status))
+            if let loadFailure {
+                ZStack {
+                    Color.black.opacity(0.65).ignoresSafeArea()
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(L10n.text("Unable to Open App"))
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Text(loadFailure)
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white.opacity(0.8))
+                        Button(L10n.text("Close")) { dismiss() }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .padding(20)
+                    .frame(maxWidth: 380, alignment: .leading)
+                    .background(Color(white: 0.14), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .padding(24)
+                }
+            } else if !started || !status.isEmpty {
+                Text(L10n.text(status))
                     .font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.85))
                     .padding(.horizontal, 12).padding(.vertical, 8)
                     .background(.black.opacity(0.55), in: Capsule()).padding(16)

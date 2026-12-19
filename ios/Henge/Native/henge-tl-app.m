@@ -143,11 +143,29 @@ static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
         [exe.lastPathComponent rangeOfString:@"Cyberpunk" options:NSCaseInsensitiveSearch].location != NSNotFound) {
         [args addObject:@"--launcher-skip"];
     }
-#if TARGET_OS_OSX
-    if (getenv("HENGE_TL_EXTRA_ARGS")) /* the Mac test only: more switches, space-separated */
-        for (NSString *a in [@(getenv("HENGE_TL_EXTRA_ARGS")) componentsSeparatedByString:@" "])
-            if (a.length) [args addObject:a];
-#endif
+    const char *extra = getenv("HENGE_TL_EXTRA_ARGS");
+    if (extra && *extra) {
+        const char *p = extra;
+        while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+            if (!*p) break;
+            NSMutableString *tok = [NSMutableString string];
+            char quote = 0;
+            while (*p) {
+                if (quote) {
+                    if (*p == quote) { quote = 0; p++; continue; }
+                    if (quote == '"' && *p == '\\' && p[1]) { p++; }
+                    [tok appendFormat:@"%c", *p++];
+                } else {
+                    if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') break;
+                    if (*p == '\'' || *p == '"') { quote = *p++; continue; }
+                    if (*p == '\\' && p[1]) { p++; }
+                    [tok appendFormat:@"%c", *p++];
+                }
+            }
+            if (tok.length) [args addObject:tok];
+        }
+    }
     return args;
 }
 
@@ -275,8 +293,14 @@ static void dump_windows(void) {
 }
 
 static NSString *tl_shared_home(void) {
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    NSString *home = [docs stringByAppendingPathComponent:@"Shared/MacHome"];
+    NSString *home = nil;
+    const char *custom = getenv("HENGE_TL_HOME");
+    if (custom && *custom) {
+        home = @(custom);
+    } else {
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        home = [docs stringByAppendingPathComponent:@"Shared/MacHome"];
+    }
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:[home stringByAppendingPathComponent:@"Documents"] withIntermediateDirectories:YES attributes:nil error:nil];
     [fm createDirectoryAtPath:[home stringByAppendingPathComponent:@"Library/Application Support"] withIntermediateDirectories:YES attributes:nil error:nil];
@@ -293,6 +317,8 @@ static int g_tl_gc_installed;
 
 static NSString *tl_gc_productCategory(GCController *self, SEL _cmd) {
     NSString *c = ((NSString *(*)(id, SEL))g_tl_orig_gc_category)(self, _cmd);
+    const char *spoof = getenv("HENGE_TL_GC_SPOOF");
+    if (spoof && !strcmp(spoof, "0")) return c;
     if (!self.extendedGamepad || [c isEqualToString:GCProductCategoryXboxOne]) return c;
     if ([c isEqualToString:GCProductCategoryDualShock4] || [c isEqualToString:GCProductCategoryDualSense]) {
         NSString *v = self.vendorName ?: @"";
@@ -350,6 +376,8 @@ static void tl_gc_install(void) {
 static void tl_gc_install(void) {}
 #endif
 
+extern char **environ;
+
 int henge_tl_app_run(void) {
     if (!g_exe) return -1;
     NSString *home = tl_shared_home();
@@ -359,9 +387,10 @@ int henge_tl_app_run(void) {
     int argc = (int)g_args.count;
     const char **argv = calloc((size_t)argc + 1, sizeof *argv);
     for (int i = 0; i < argc; i++) argv[i] = strdup(g_args[i].UTF8String);
-    NSString *homeEnv = [@"HOME=" stringByAppendingString:home];
-    NSString *tmpEnv = tmp.length ? [@"TMPDIR=" stringByAppendingString:tmp] : nil;
-    const char *envp[] = {strdup(homeEnv.UTF8String), tmpEnv ? strdup(tmpEnv.UTF8String) : NULL, NULL};
+    size_t envc = 0;
+    if (environ) while (environ[envc]) envc++;
+    const char **envp = calloc(envc + 1, sizeof *envp);
+    for (size_t i = 0; i < envc; i++) envp[i] = strdup(environ[i]);
     if (getenv("HENGE_TL_DUMP"))
         for (int i = 0; i < 2; i++) {
             CFRunLoopTimerRef d = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + (i ? 40 : 15), 0, 0, 0,

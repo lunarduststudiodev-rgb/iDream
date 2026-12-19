@@ -88,6 +88,15 @@ final class MacAppsStore: ObservableObject {
         return docs.appendingPathComponent("Mac Apps", isDirectory: true)
     }
 
+    nonisolated static func isTarArchive(_ url: URL) -> Bool {
+        let lower = url.lastPathComponent.lowercased()
+        return lower.hasSuffix(".tar")
+            || lower.hasSuffix(".tar.gz")
+            || lower.hasSuffix(".tgz")
+            || lower.hasSuffix(".tar.bz2")
+            || lower.hasSuffix(".tbz2")
+    }
+
     func reload() {
         let folder = Self.folder
         let shared = Sharing.folder
@@ -100,7 +109,7 @@ final class MacAppsStore: ObservableObject {
             for dir in [folder, shared] {
                 let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey])) ?? []
                 for item in items where !item.lastPathComponent.hasPrefix(".") && item.pathExtension != "txt" {
-                    if item.pathExtension.lowercased() == "tar" {
+                    if Self.isTarArchive(item) {
                         tarCandidates.append(item)
                         continue
                     }
@@ -110,7 +119,7 @@ final class MacAppsStore: ObservableObject {
                         for s in sub where !s.lastPathComponent.hasPrefix(".") {
                             let ext = s.pathExtension.lowercased()
                             if ext == "app" { candidates.append(s) }
-                            else if ext == "tar" { tarCandidates.append(s) }
+                            else if Self.isTarArchive(s) { tarCandidates.append(s) }
                         }
                     }
                 }
@@ -184,9 +193,9 @@ final class MacAppsStore: ObservableObject {
         }
     }
 
-    /// A .dmg (its apps and programs are copied out), a .tar (unpacked preserving symlinks & +x), an .app, or a lone program.
+    /// A .dmg (its apps and programs are copied out), a .tar/.tar.gz/.tar.bz2 (unpacked preserving symlinks & +x), an .app, or a lone program.
     func bring(in url: URL) {
-        if url.pathExtension.lowercased() == "tar" {
+        if Self.isTarArchive(url) {
             extractTar(url, deleteAfter: false)
             return
         }
@@ -261,7 +270,7 @@ struct MacAppsView: View {
                     if let busy = store.busy { NoticeRow(symbol: "arrow.down.circle.fill", text: busy) }
                     if let problem = store.problem { NoticeRow(symbol: "exclamationmark.triangle.fill", text: problem, tint: Desk.warn) }
                     if !store.archives.isEmpty {
-                        DeskHeading(L10n.text("Archives (.tar)"))
+                        DeskHeading(L10n.text("Archives (.tar / .tar.gz / .tar.bz2)"))
                         ForEach(store.archives) { tar in
                             Button { pendingTar = tar } label: {
                                 HStack(spacing: 14) {
@@ -306,7 +315,7 @@ struct MacAppsView: View {
                     Button { picking = true } label: { Image(systemName: "plus") }.accessibilityLabel(L10n.text("Import Mac App"))
                 }
             }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .data] + [UTType(filenameExtension: "tar")].compactMap { $0 }) { result in
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .gzip, .bz2, .data] + ["tar", "tgz", "tbz2"].compactMap { UTType(filenameExtension: $0) }) { result in
                 if case let .success(url) = result { store.bring(in: url) }
             }
             .confirmationDialog(
@@ -378,8 +387,61 @@ struct MacAppRunView: View {
     @AppStorage("henge.tl.resAuto") private var resAuto = true
     @AppStorage("henge.tl.resW") private var resW = 0
     @AppStorage("henge.tl.resH") private var resH = 0
+    @AppStorage("henge.tl.resRetina") private var resRetina = false
     @State private var customWidthText = ""
     @State private var customHeightText = ""
+    @State private var isolatedHome = false
+    @State private var spoofXboxController = true
+    @State private var customArgs = ""
+    @State private var customEnv = ""
+    @State private var profileLoaded = false
+
+    private var profileKeyPrefix: String {
+        let raw = app.identifier.isEmpty ? app.name : app.identifier
+        let safe = raw.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-" ? String($0) : "_" }.joined()
+        return "henge.tl.profile.\(safe)."
+    }
+
+    private func loadAppProfile() {
+        guard !profileLoaded else { return }
+        profileLoaded = true
+        let d = UserDefaults.standard
+        let p = profileKeyPrefix
+        if d.object(forKey: p + "poolMB") != nil { poolMB = d.integer(forKey: p + "poolMB") }
+        if d.object(forKey: p + "cpuCores") != nil { cpuCores = d.integer(forKey: p + "cpuCores") }
+        if d.object(forKey: p + "gpuCores") != nil { gpuCores = d.integer(forKey: p + "gpuCores") }
+        if d.object(forKey: p + "resAuto") != nil { resAuto = d.bool(forKey: p + "resAuto") }
+        if d.object(forKey: p + "resW") != nil { resW = d.integer(forKey: p + "resW") }
+        if d.object(forKey: p + "resH") != nil { resH = d.integer(forKey: p + "resH") }
+        if d.object(forKey: p + "resRetina") != nil { resRetina = d.bool(forKey: p + "resRetina") }
+        isolatedHome = d.bool(forKey: p + "isolatedHome")
+        spoofXboxController = d.object(forKey: p + "spoofXboxController") == nil ? true : d.bool(forKey: p + "spoofXboxController")
+        customArgs = d.string(forKey: p + "customArgs") ?? ""
+        customEnv = d.string(forKey: p + "customEnv") ?? ""
+    }
+
+    private func saveAppProfile() {
+        let d = UserDefaults.standard
+        let p = profileKeyPrefix
+        d.set(poolMB, forKey: p + "poolMB")
+        d.set(cpuCores, forKey: p + "cpuCores")
+        d.set(gpuCores, forKey: p + "gpuCores")
+        d.set(resAuto, forKey: p + "resAuto")
+        d.set(resW, forKey: p + "resW")
+        d.set(resH, forKey: p + "resH")
+        d.set(resRetina, forKey: p + "resRetina")
+        d.set(isolatedHome, forKey: p + "isolatedHome")
+        d.set(spoofXboxController, forKey: p + "spoofXboxController")
+        d.set(customArgs, forKey: p + "customArgs")
+        d.set(customEnv, forKey: p + "customEnv")
+    }
+
+    private var isolatedHomeDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let raw = app.identifier.isEmpty ? app.name : app.identifier
+        let safe = raw.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "." || $0 == "-" ? String($0) : "_" }.joined()
+        return docs.appendingPathComponent("Mac Apps Data", isDirectory: true).appendingPathComponent(safe, isDirectory: true)
+    }
 
     private var defaultRes: (Int, Int) {
         let nb = UIScreen.main.nativeBounds
@@ -548,6 +610,8 @@ struct MacAppRunView: View {
                         Toggle(L10n.text("Auto (Match Device)"), isOn: $resAuto)
                             .font(.system(size: 16))
                         if !resAuto {
+                            Toggle(L10n.text("Retina Scaling (2×)"), isOn: $resRetina)
+                                .font(.system(size: 15))
                             let resolutionGroups: [(String, [(String, Int, Int)])] = [
                                 ("iPad Pro 13″ (M5)", [("100%", 2752, 2064), ("60%", 1652, 1238), ("50%", 1376, 1032)]),
                                 ("iPad Pro 11″ (M5)", [("100%", 2420, 1668), ("60%", 1452, 1002), ("50%", 1210, 834)]),
@@ -617,13 +681,53 @@ struct MacAppRunView: View {
                                 if customWidthText.isEmpty { customWidthText = "\(effectiveResW)" }
                                 if customHeightText.isEmpty { customHeightText = "\(effectiveResH)" }
                             }
-                            Text(L10n.format("Active resolution: %@ × %@ (1:1 pixels).", String(effectiveResW), String(effectiveResH)))
+                            Text(L10n.format("Active resolution: %@ × %@ (%@).", String(effectiveResW), String(effectiveResH), resRetina ? "2× Retina" : "1:1 pixels"))
                                 .font(.system(size: 13)).foregroundStyle(Desk.dim)
                         }
                     }
                     .padding(17).deskCard()
 
+                    DeskHeading(L10n.text("Compatibility"))
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle(L10n.text("Isolated Home Folder"), isOn: $isolatedHome)
+                            .font(.system(size: 15))
+                        Text(L10n.text("Stores this app's Documents, Preferences, and Application Support in its own folder instead of Shared/MacHome."))
+                            .font(.system(size: 12)).foregroundStyle(Desk.dim)
+
+                        Divider()
+
+                        Toggle(L10n.text("Spoof Third-Party Gamepads as Xbox One"), isOn: $spoofXboxController)
+                            .font(.system(size: 15))
+
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(L10n.text("Custom Launch Arguments"))
+                                .font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.dim)
+                            TextField("--windowed --launcher-skip", text: $customArgs)
+                                .font(.system(size: 13, design: .monospaced))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .padding(.horizontal, 10).padding(.vertical, 8)
+                                .background(Desk.raised.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(L10n.text("Environment Variables (KEY=VALUE per line)"))
+                                .font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.dim)
+                            TextField("SteamAppId=1091500", text: $customEnv, axis: .vertical)
+                                .lineLimit(2...5)
+                                .font(.system(size: 13, design: .monospaced))
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .padding(.horizontal, 10).padding(.vertical, 8)
+                                .background(Desk.raised.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                    }
+                    .padding(17).deskCard()
+
                     Button(L10n.text("Open Window (Experimental)")) {
+                        saveAppProfile()
                         let clampedMB = min(max(Device.memoryChoicesMB.lowerBound, poolMB), Device.memoryChoicesMB.upperBound)
                         setenv("TL_MEM_MB", String(clampedMB), 1)
                         setenv("TL_MEM_GB", String(max(1, clampedMB / 1024)), 1)
@@ -631,7 +735,28 @@ struct MacAppRunView: View {
                         setenv("TL_CYBERPUNK_POOL_GB", String(max(4, min(16, (clampedMB / 4096) * 4))), 1)
                         if cpuCores > 0 { setenv("TL_CPU_CORES", String(cpuCores), 1) } else { unsetenv("TL_CPU_CORES") }
                         if gpuCores > 0 { setenv("TL_GPU_CORES", String(gpuCores), 1) } else { unsetenv("TL_GPU_CORES") }
-                        HengeLog.log("macapps", "profile pool=\(GuestRAMBudget.text(clampedMB)) (\(clampedMB)MB) cpu=\(cpuCores) gpu=\(gpuCores) res=\(resAuto ? "auto" : "\(effectiveResW)x\(effectiveResH)")")
+                        setenv("HENGE_TL_GC_SPOOF", spoofXboxController ? "1" : "0", 1)
+                        if isolatedHome {
+                            let homeURL = isolatedHomeDirectory
+                            try? FileManager.default.createDirectory(at: homeURL, withIntermediateDirectories: true)
+                            setenv("HENGE_TL_HOME", homeURL.path, 1)
+                        } else {
+                            unsetenv("HENGE_TL_HOME")
+                        }
+                        let trimmedArgs = customArgs.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmedArgs.isEmpty {
+                            setenv("HENGE_TL_EXTRA_ARGS", trimmedArgs, 1)
+                        } else {
+                            unsetenv("HENGE_TL_EXTRA_ARGS")
+                        }
+                        for rawLine in customEnv.split(whereSeparator: \.isNewline) {
+                            let line = rawLine.trimmingCharacters(in: .whitespaces)
+                            guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
+                            let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+                            let val = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+                            if !key.isEmpty { setenv(key, val, 1) }
+                        }
+                        HengeLog.log("macapps", "profile pool=\(GuestRAMBudget.text(clampedMB)) (\(clampedMB)MB) cpu=\(cpuCores) gpu=\(gpuCores) res=\(resAuto ? "auto" : "\(effectiveResW)x\(effectiveResH)") retina=\(resRetina) isolatedHome=\(isolatedHome)")
                         showScreen = true
                     }
                         .buttonStyle(DeskButtonStyle()).disabled(henge_tl_ran_program() != 0).padding(.top, 12)
@@ -644,6 +769,8 @@ struct MacAppRunView: View {
         }
         .background(Desk.page)
         .navigationTitle(app.name)
+        .onAppear { loadAppProfile() }
+        .onDisappear { saveAppProfile() }
         .fullScreenCover(isPresented: $showScreen) { MacAppScreen(app: app) }
         .confirmationDialog(L10n.format("Delete \"%@\"?", app.name), isPresented: $confirmDelete, titleVisibility: .visible) {
             Button(L10n.text("Delete"), role: .destructive) { store.delete(app); dismiss() }

@@ -1,3 +1,4 @@
+import AVFAudio
 import SwiftUI
 import GameController
 
@@ -306,6 +307,7 @@ struct SessionView: View {
             MdnsBridge.shared.stop()
             MicForwarder.shared.unregister()
             CameraForwarder.shared.unregister()
+            try? AVAudioSession.sharedInstance().setCategory(.playback, options: [.mixWithOthers])
         }
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
         .task(id: bootAttempt) { await run() }

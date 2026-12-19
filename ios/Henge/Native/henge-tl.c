@@ -291,7 +291,8 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
 }
 
 
-/* ---- built-in streaming tar extractor (USTAR + PAX + GNU LongLink + base-256) ---- */
+/* ---- built-in streaming tar extractor (USTAR + PAX + GNU LongLink + base-256 + gzip/bzip2) ---- */
+#include <bzlib.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -303,6 +304,7 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <zlib.h>
 
 static unsigned long long g_tl_tar_done = 0;
 static unsigned long long g_tl_tar_total = 0;
@@ -310,6 +312,129 @@ static unsigned long long g_tl_tar_total = 0;
 void henge_tl_tar_progress(unsigned long long *done, unsigned long long *total) {
     if (done) *done = __atomic_load_n(&g_tl_tar_done, __ATOMIC_RELAXED);
     if (total) *total = __atomic_load_n(&g_tl_tar_total, __ATOMIC_RELAXED);
+}
+
+typedef enum {
+    TL_TAR_PLAIN = 0,
+    TL_TAR_GZIP = 1,
+    TL_TAR_BZIP2 = 2
+} TlTarKind;
+
+typedef struct {
+    TlTarKind kind;
+    FILE *fp;
+    gzFile gz;
+    BZFILE *bz;
+    int bz_eof;
+} TlTarStream;
+
+static int tl_tar_stream_open(TlTarStream *s, const char *path, char *err, size_t errlen) {
+    memset(s, 0, sizeof(*s));
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        if (err && errlen) snprintf(err, errlen, "cannot open %s: %s", path, strerror(errno));
+        return -1;
+    }
+    unsigned char magic[6] = {0};
+    size_t got = fread(magic, 1, sizeof(magic), fp);
+    if (got >= 6 && magic[0] == 0xfd && magic[1] == '7' && magic[2] == 'z' &&
+        magic[3] == 'X' && magic[4] == 'Z' && magic[5] == 0x00) {
+        fclose(fp);
+        if (err && errlen) snprintf(err, errlen, "xz tar (.tar.xz) is not supported; repack with tar -cf or tar -czf");
+        return -1;
+    }
+    if (got >= 2 && magic[0] == 0x1f && magic[1] == 0x8b) {
+        fclose(fp);
+        s->gz = gzopen(path, "rb");
+        if (!s->gz) {
+            if (err && errlen) snprintf(err, errlen, "cannot open gzip archive %s", path);
+            return -1;
+        }
+        gzbuffer(s->gz, 256 * 1024);
+        s->kind = TL_TAR_GZIP;
+        return 0;
+    }
+    if (got >= 3 && magic[0] == 'B' && magic[1] == 'Z' && magic[2] == 'h') {
+        rewind(fp);
+        int bzerr = BZ_OK;
+        s->bz = BZ2_bzReadOpen(&bzerr, fp, 0, 0, NULL, 0);
+        if (!s->bz || bzerr != BZ_OK) {
+            if (s->bz) BZ2_bzReadClose(&bzerr, s->bz);
+            fclose(fp);
+            if (err && errlen) snprintf(err, errlen, "cannot open bzip2 archive %s (bzerr %d)", path, bzerr);
+            return -1;
+        }
+        s->fp = fp;
+        s->kind = TL_TAR_BZIP2;
+        return 0;
+    }
+    rewind(fp);
+    s->fp = fp;
+    s->kind = TL_TAR_PLAIN;
+    return 0;
+}
+
+static void tl_tar_stream_close(TlTarStream *s) {
+    if (s->kind == TL_TAR_GZIP && s->gz) {
+        gzclose(s->gz);
+        s->gz = NULL;
+    } else if (s->kind == TL_TAR_BZIP2) {
+        int bzerr = BZ_OK;
+        if (s->bz) { BZ2_bzReadClose(&bzerr, s->bz); s->bz = NULL; }
+        if (s->fp) { fclose(s->fp); s->fp = NULL; }
+    } else if (s->fp) {
+        fclose(s->fp);
+        s->fp = NULL;
+    }
+}
+
+static void tl_tar_stream_update_progress(TlTarStream *s, uint64_t pos) {
+    uint64_t reported = pos;
+    if (s->kind == TL_TAR_GZIP && s->gz) {
+        z_off_t off = gzoffset(s->gz);
+        if (off >= 0) reported = (uint64_t)off;
+    } else if (s->kind == TL_TAR_BZIP2 && s->fp) {
+        off_t off = ftello(s->fp);
+        if (off >= 0) reported = (uint64_t)off;
+    }
+    __atomic_store_n(&g_tl_tar_done, (unsigned long long)reported, __ATOMIC_RELAXED);
+}
+
+static ssize_t tl_tar_stream_read(TlTarStream *s, void *dst, size_t n) {
+    if (n == 0) return 0;
+    if (s->kind == TL_TAR_PLAIN) {
+        size_t r = fread(dst, 1, n, s->fp);
+        if (r == 0 && ferror(s->fp)) return -1;
+        return (ssize_t)r;
+    }
+    if (s->kind == TL_TAR_GZIP) {
+        size_t total = 0;
+        unsigned char *out = dst;
+        while (total < n) {
+            unsigned int chunk = (n - total) > (size_t)INT_MAX ? (unsigned int)INT_MAX : (unsigned int)(n - total);
+            int r = gzread(s->gz, out + total, chunk);
+            if (r < 0) return -1;
+            if (r == 0) break;
+            total += (size_t)r;
+        }
+        return (ssize_t)total;
+    }
+    if (s->bz_eof) return 0;
+    size_t total = 0;
+    unsigned char *out = dst;
+    while (total < n) {
+        int bzerr = BZ_OK;
+        int chunk = (n - total) > (size_t)INT_MAX ? INT_MAX : (int)(n - total);
+        int r = BZ2_bzRead(&bzerr, s->bz, out + total, chunk);
+        if (r > 0) total += (size_t)r;
+        if (bzerr == BZ_STREAM_END) {
+            s->bz_eof = 1;
+            break;
+        }
+        if (bzerr != BZ_OK) return -1;
+        if (r == 0) break;
+    }
+    return (ssize_t)total;
 }
 
 static void tl_tar_set_err(char *err, size_t errlen, const char *fmt, ...) {
@@ -464,17 +589,27 @@ static int tl_tar_write_all(int fd, const unsigned char *buf, size_t n) {
     return 0;
 }
 
-static int tl_tar_skip(FILE *fp, uint64_t n, uint64_t *pos) {
+static int tl_tar_skip(TlTarStream *s, uint64_t n, uint64_t *pos) {
     if (n == 0) return 0;
-    if (n <= (uint64_t)INT64_MAX && fseeko(fp, (off_t)n, SEEK_CUR) == 0) {
+    if (s->kind == TL_TAR_PLAIN && n <= (uint64_t)INT64_MAX && fseeko(s->fp, (off_t)n, SEEK_CUR) == 0) {
         *pos += n;
-        __atomic_store_n(&g_tl_tar_done, (unsigned long long)(*pos), __ATOMIC_RELAXED);
+        tl_tar_stream_update_progress(s, *pos);
         return 0;
     }
-    return -1;
+    unsigned char sink[16384];
+    uint64_t rem = n;
+    while (rem > 0) {
+        size_t chunk = rem > sizeof(sink) ? sizeof(sink) : (size_t)rem;
+        ssize_t r = tl_tar_stream_read(s, sink, chunk);
+        if (r <= 0) return -1;
+        rem -= (uint64_t)r;
+        *pos += (uint64_t)r;
+    }
+    tl_tar_stream_update_progress(s, *pos);
+    return 0;
 }
 
-static char *tl_tar_read_meta(FILE *fp, uint64_t size, uint64_t *pos, char *err, size_t errlen) {
+static char *tl_tar_read_meta(TlTarStream *s, uint64_t size, uint64_t *pos, char *err, size_t errlen) {
     if (size > 16ULL * 1024ULL * 1024ULL) {
         tl_tar_set_err(err, errlen, "tar metadata block too large (%llu bytes)", (unsigned long long)size);
         return NULL;
@@ -484,16 +619,16 @@ static char *tl_tar_read_meta(FILE *fp, uint64_t size, uint64_t *pos, char *err,
         tl_tar_set_err(err, errlen, "out of memory reading tar metadata");
         return NULL;
     }
-    size_t got = size ? fread(m, 1, (size_t)size, fp) : 0;
-    if (got != (size_t)size) {
+    ssize_t got = size ? tl_tar_stream_read(s, m, (size_t)size) : 0;
+    if (got != (ssize_t)size) {
         free(m);
         tl_tar_set_err(err, errlen, "truncated tar metadata block");
         return NULL;
     }
     m[size] = '\0';
-    *pos += got;
+    *pos += (uint64_t)got;
     uint64_t pad = (512ULL - (size & 511ULL)) & 511ULL;
-    if (tl_tar_skip(fp, pad, pos) != 0) {
+    if (tl_tar_skip(s, pad, pos) != 0) {
         free(m);
         tl_tar_set_err(err, errlen, "failed to skip tar metadata padding");
         return NULL;
@@ -602,20 +737,19 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
         tl_tar_set_err(err, errlen, "cannot stat %s: %s", tar_path, strerror(errno));
         return -1;
     }
-    FILE *fp = fopen(tar_path, "rb");
-    if (!fp) {
-        tl_tar_set_err(err, errlen, "cannot open %s: %s", tar_path, strerror(errno));
+    TlTarStream stream;
+    if (tl_tar_stream_open(&stream, tar_path, err, errlen) != 0) {
         return -1;
     }
     const size_t bufsz = 1024 * 1024;
     unsigned char *buf = malloc(bufsz);
     if (!buf) {
-        fclose(fp);
+        tl_tar_stream_close(&stream);
         tl_tar_set_err(err, errlen, "out of memory allocating tar buffer");
         return -1;
     }
     if (tl_tar_mkdirs_under(dest_dir, NULL, 0755) != 0) {
-        free(buf); fclose(fp);
+        free(buf); tl_tar_stream_close(&stream);
         tl_tar_set_err(err, errlen, "cannot create destination %s: %s", dest_dir, strerror(errno));
         return -1;
     }
@@ -625,7 +759,7 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
     char base[PATH_MAX];
     int blen = snprintf(base, sizeof(base), "%s", dest_dir);
     if (blen <= 0 || (size_t)blen >= sizeof(base)) {
-        free(buf); fclose(fp);
+        free(buf); tl_tar_stream_close(&stream);
         tl_tar_set_err(err, errlen, "destination path too long");
         return -1;
     }
@@ -642,7 +776,12 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
     int rc = 0;
 
     for (;;) {
-        size_t got = fread(hdr, 1, 512, fp);
+        ssize_t got = tl_tar_stream_read(&stream, hdr, 512);
+        if (got < 0) {
+            tl_tar_set_err(err, errlen, "failed reading tar archive");
+            rc = -1;
+            break;
+        }
         if (got == 0) {
             if (entries == 0 && !meta_seen) {
                 tl_tar_set_err(err, errlen, "empty tar archive");
@@ -656,22 +795,8 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
             break;
         }
         pos += 512;
-        __atomic_store_n(&g_tl_tar_done, (unsigned long long)pos, __ATOMIC_RELAXED);
+        tl_tar_stream_update_progress(&stream, pos);
 
-        if (entries == 0 && !meta_seen) {
-            if (hdr[0] == 0x1f && hdr[1] == 0x8b) {
-                tl_tar_set_err(err, errlen, "gzip tar (.tar.gz/.tgz) is not supported; repack with tar -cf (no -z)");
-                rc = -1; break;
-            }
-            if (hdr[0] == 'B' && hdr[1] == 'Z' && hdr[2] == 'h') {
-                tl_tar_set_err(err, errlen, "bzip2 tar is not supported; repack with tar -cf");
-                rc = -1; break;
-            }
-            if (hdr[0] == 0xfd && hdr[1] == '7' && hdr[2] == 'z' && hdr[3] == 'X' && hdr[4] == 'Z' && hdr[5] == 0x00) {
-                tl_tar_set_err(err, errlen, "xz tar is not supported; repack with tar -cf");
-                rc = -1; break;
-            }
-        }
         if (tl_tar_is_zero(hdr)) break;
 
         if (!tl_tar_checksum_ok(hdr)) {
@@ -689,7 +814,7 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
 
         if (type == 'x') {
             meta_seen = 1;
-            char *m = tl_tar_read_meta(fp, hdr_size, &pos, err, errlen);
+            char *m = tl_tar_read_meta(&stream, hdr_size, &pos, err, errlen);
             if (!m) { rc = -1; break; }
             tl_tar_parse_pax(m, (size_t)hdr_size, &pax_path, &pax_link, &pax_has_size, &pax_size);
             free(m);
@@ -698,7 +823,7 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
         if (type == 'g' || type == 'X') {
             meta_seen = 1;
             uint64_t pad = (512ULL - (hdr_size & 511ULL)) & 511ULL;
-            if (tl_tar_skip(fp, hdr_size + pad, &pos) != 0) {
+            if (tl_tar_skip(&stream, hdr_size + pad, &pos) != 0) {
                 tl_tar_set_err(err, errlen, "failed to skip global pax header");
                 rc = -1; break;
             }
@@ -707,14 +832,14 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
         if (type == 'L') {
             meta_seen = 1;
             free(gnu_long_name);
-            gnu_long_name = tl_tar_read_meta(fp, hdr_size, &pos, err, errlen);
+            gnu_long_name = tl_tar_read_meta(&stream, hdr_size, &pos, err, errlen);
             if (!gnu_long_name) { rc = -1; break; }
             continue;
         }
         if (type == 'K') {
             meta_seen = 1;
             free(gnu_long_link);
-            gnu_long_link = tl_tar_read_meta(fp, hdr_size, &pos, err, errlen);
+            gnu_long_link = tl_tar_read_meta(&stream, hdr_size, &pos, err, errlen);
             if (!gnu_long_link) { rc = -1; break; }
             continue;
         }
@@ -765,7 +890,7 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
         }
 
         if (tl_tar_is_junk(rel)) {
-            if (tl_tar_skip(fp, fsize + pad, &pos) != 0) {
+            if (tl_tar_skip(&stream, fsize + pad, &pos) != 0) {
                 tl_tar_set_err(err, errlen, "failed to skip ignored tar entry");
                 rc = -1; break;
             }
@@ -786,7 +911,7 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
                 tl_tar_set_err(err, errlen, "mkdir %s failed: %s", rel, strerror(errno));
                 rc = -1; break;
             }
-            if (tl_tar_skip(fp, fsize + pad, &pos) != 0) {
+            if (tl_tar_skip(&stream, fsize + pad, &pos) != 0) {
                 tl_tar_set_err(err, errlen, "skip dir payload failed");
                 rc = -1; break;
             }
@@ -801,7 +926,7 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
                 tl_tar_set_err(err, errlen, "symlink %s -> %s failed: %s", rel, link_target, strerror(errno));
                 rc = -1; break;
             }
-            if (tl_tar_skip(fp, fsize + pad, &pos) != 0) {
+            if (tl_tar_skip(&stream, fsize + pad, &pos) != 0) {
                 tl_tar_set_err(err, errlen, "skip symlink payload failed");
                 rc = -1; break;
             }
@@ -826,7 +951,7 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
                     }
                 }
             }
-            if (tl_tar_skip(fp, fsize + pad, &pos) != 0) {
+            if (tl_tar_skip(&stream, fsize + pad, &pos) != 0) {
                 tl_tar_set_err(err, errlen, "skip hardlink payload failed");
                 rc = -1; break;
             }
@@ -845,18 +970,18 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
             uint64_t rem = fsize;
             while (rem > 0) {
                 size_t chunk = rem > (uint64_t)bufsz ? bufsz : (size_t)rem;
-                size_t r = fread(buf, 1, chunk, fp);
-                if (r == 0) {
+                ssize_t r = tl_tar_stream_read(&stream, buf, chunk);
+                if (r <= 0) {
                     tl_tar_set_err(err, errlen, "truncated file in tar: %s", rel);
                     rc = -1; break;
                 }
-                pos += r;
-                __atomic_store_n(&g_tl_tar_done, (unsigned long long)pos, __ATOMIC_RELAXED);
-                if (tl_tar_write_all(fd, buf, r) != 0) {
+                pos += (uint64_t)r;
+                tl_tar_stream_update_progress(&stream, pos);
+                if (tl_tar_write_all(fd, buf, (size_t)r) != 0) {
                     tl_tar_set_err(err, errlen, "write %s failed: %s", rel, strerror(errno));
                     rc = -1; break;
                 }
-                rem -= r;
+                rem -= (uint64_t)r;
             }
             fchmod(fd, ((mode_t)hdr_mode & 0777) | 0600);
             if (close(fd) != 0 && rc == 0) {
@@ -864,13 +989,13 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
                 rc = -1;
             }
             if (rc != 0) break;
-            if (tl_tar_skip(fp, pad, &pos) != 0) {
+            if (tl_tar_skip(&stream, pad, &pos) != 0) {
                 tl_tar_set_err(err, errlen, "skip file padding failed: %s", rel);
                 rc = -1; break;
             }
             entries++;
         } else {
-            if (tl_tar_skip(fp, fsize + pad, &pos) != 0) {
+            if (tl_tar_skip(&stream, fsize + pad, &pos) != 0) {
                 tl_tar_set_err(err, errlen, "skip special entry failed");
                 rc = -1; break;
             }
@@ -882,7 +1007,7 @@ int henge_tl_import_tar(const char *tar_path, const char *dest_dir, char *err, s
     free(gnu_long_name);
     free(gnu_long_link);
     free(buf);
-    fclose(fp);
+    tl_tar_stream_close(&stream);
     if (rc == 0) {
         __atomic_store_n(&g_tl_tar_done, (unsigned long long)arch_st.st_size, __ATOMIC_RELAXED);
         return entries > 0 ? entries : 1;
